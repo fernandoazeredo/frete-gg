@@ -625,7 +625,9 @@
     map: null,
     layerRoute: null,
     markers: [],
-    extrato: []
+    extrato: [],
+    calc: { busy: false, promise: null, key: "", doneKey: "", runId: 0 },
+    adding: false
   };
 
   var frac = {
@@ -633,6 +635,8 @@
     layerRoute: null,
     markers: [],
     destinosInputs: [],
+    calc: { busy: false, promise: null, key: "", doneKey: "", runId: 0 },
+    adding: false,
     last: {
       destinos: [],
       legs: [],
@@ -1018,9 +1022,111 @@
   }
 
   /* =========================
+     CONTROLE DE CÁLCULO
+     Evita salvar no histórico antes de a rota terminar de calcular.
+     ========================= */
+  var MSG_CALCULANDO = "Calculando…";
+
+  function normKeyPart(v) {
+    return String(v || "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .toLowerCase();
+  }
+
+  function pontaRouteKey() {
+    return [
+      normKeyPart(elPonta.origem ? elPonta.origem.value : ""),
+      normKeyPart(elPonta.destino ? elPonta.destino.value : "")
+    ].join("|");
+  }
+
+  function fracRouteKey() {
+    return [normKeyPart(elFrac.origem ? elFrac.origem.value : "")]
+      .concat(fracGetDestinosValues().map(normKeyPart))
+      .join("|");
+  }
+
+  function setResCalculando(group) {
+    setText(group.resCustoBase, MSG_CALCULANDO);
+    setText(group.resCustosAdicionais, MSG_CALCULANDO);
+    setText(group.resCustoTotal, MSG_CALCULANDO);
+    setText(group.resLucro, MSG_CALCULANDO);
+    setText(group.resFrete, MSG_CALCULANDO);
+  }
+
+  function setAddBtnCalculando(btn, on) {
+    if (!btn) return;
+    if (on) {
+      if (!btn.getAttribute("data-label"))
+        btn.setAttribute("data-label", btn.textContent);
+      btn.textContent = "Calculando…";
+      btn.setAttribute("aria-busy", "true");
+      btn.style.opacity = "0.7";
+    } else {
+      var label = btn.getAttribute("data-label");
+      if (label) btn.textContent = label;
+      btn.removeAttribute("aria-busy");
+      btn.style.opacity = "";
+    }
+  }
+
+  // Inicia (ou reaproveita) o cálculo da rota. Resolve true quando há distância válida.
+  function runCalc(stateObj, key, force, hasResult, start) {
+    var c = stateObj.calc;
+    if (c.busy && c.key === key) return c.promise;
+    if (!force && !c.busy && c.doneKey === key && hasResult())
+      return Promise.resolve(true);
+
+    c.runId += 1;
+    var myId = c.runId;
+    c.busy = true;
+    c.key = key;
+    c.doneKey = "";
+
+    var isCurrent = function () {
+      return stateObj.calc.runId === myId;
+    };
+
+    c.promise = Promise.resolve()
+      .then(function () {
+        return start(isCurrent);
+      })
+      .then(
+        function (ok) {
+          return !!ok;
+        },
+        function () {
+          return false;
+        }
+      )
+      .then(function (ok) {
+        if (isCurrent()) {
+          c.busy = false;
+          if (ok) c.doneKey = key;
+          scheduleSaveForms();
+        }
+        return ok && isCurrent();
+      });
+
+    return c.promise;
+  }
+
+  function cancelCalc(stateObj) {
+    stateObj.calc.runId += 1;
+    stateObj.calc.busy = false;
+    stateObj.calc.doneKey = "";
+    stateObj.calc.key = "";
+  }
+
+  /* =========================
      PONTA: PREVIEW + ROTA
      ========================= */
   function recalcPontaPreview() {
+    if (ponta.calc.busy) {
+      setResCalculando(elPonta);
+      return;
+    }
     var km = parseBRLToNumber(elPonta.dist ? elPonta.dist.value : "");
     var vkm = getValorKmFromUI(elPonta.tipo, elPonta.valorKm);
     var baseCent = toCents(km * vkm);
@@ -1077,7 +1183,8 @@
     return true;
   }
 
-  function pontaCalcularRota() {
+  function pontaCalcularRota(force) {
+    force = force === true;
     var origem = elPonta.origem ? elPonta.origem.value : "";
     var destino = elPonta.destino ? elPonta.destino.value : "";
 
@@ -1085,48 +1192,68 @@
       setText(elPonta.mapStatus, "Status: informe origem e destino.");
       if (!String(origem || "").trim()) markFieldInvalid(elPonta.origem);
       else markFieldInvalid(elPonta.destino);
-      return;
+      return Promise.resolve(false);
     }
 
     if (!validarTipoVeiculo(elPonta, "Ponta a Ponta")) {
       setText(elPonta.mapStatus, "Status: selecione o tipo de veículo.");
-      return;
+      return Promise.resolve(false);
     }
 
-    setText(elPonta.mapStatus, "Status: geocodificando...");
-    Promise.all([geocodeOne(origem), geocodeOne(destino)])
-      .then(function (pts) {
-        var o = pts[0],
-          d = pts[1];
-        setText(elPonta.mapStatus, "Status: calculando rota...");
-        return osrmRoute([o.lon + "," + o.lat, d.lon + "," + d.lat])
-          .then(function (route) {
-            var km = clampNum(route.distance) / 1000;
-            if (elPonta.dist) elPonta.dist.value = toFixed1PtBr(km);
-            drawRoute(ponta, route.geometry, [o, d], true);
-            setText(elPonta.mapStatus, "Status: rota calculada.");
-            recalcPontaPreview();
-          })
-          .catch(function () {
-            var kmEstimado = haversineKm(o, d);
-            if (elPonta.dist) elPonta.dist.value = toFixed1PtBr(kmEstimado);
-            drawRoute(ponta, lineGeometryFromPoints([o, d]), [o, d], true);
-            setText(
-              elPonta.mapStatus,
-              "Status: rota estimada. Confira a distância antes de salvar."
-            );
-            recalcPontaPreview();
-          });
-      })
-      .catch(function (err) {
-        var msg = err && err.message ? err.message : "falha";
-        setText(elPonta.mapStatus, "Status: erro — " + msg);
-        showToast("Ponta a Ponta: " + msg, "error");
+    return runCalc(
+      ponta,
+      pontaRouteKey(),
+      force,
+      function () {
+        return parseBRLToNumber(elPonta.dist ? elPonta.dist.value : "") > 0;
+      },
+      function (isCurrent) {
+        setResCalculando(elPonta);
+        setText(elPonta.mapStatus, "Status: geocodificando...");
 
-        if (msg.indexOf(origem) >= 0) markFieldInvalid(elPonta.origem);
-        else if (msg.indexOf(destino) >= 0)
-          markFieldInvalid(elPonta.destino);
-      });
+        return Promise.all([geocodeOne(origem), geocodeOne(destino)])
+          .then(function (pts) {
+            if (!isCurrent()) return false;
+            var o = pts[0],
+              d = pts[1];
+            setText(elPonta.mapStatus, "Status: calculando rota...");
+            return osrmRoute([o.lon + "," + o.lat, d.lon + "," + d.lat])
+              .then(function (route) {
+                if (!isCurrent()) return false;
+                var km = clampNum(route.distance) / 1000;
+                if (elPonta.dist) elPonta.dist.value = toFixed1PtBr(km);
+                drawRoute(ponta, route.geometry, [o, d], true);
+                setText(elPonta.mapStatus, "Status: rota calculada.");
+                return true;
+              })
+              .catch(function () {
+                if (!isCurrent()) return false;
+                var kmEstimado = haversineKm(o, d);
+                if (elPonta.dist) elPonta.dist.value = toFixed1PtBr(kmEstimado);
+                drawRoute(ponta, lineGeometryFromPoints([o, d]), [o, d], true);
+                setText(
+                  elPonta.mapStatus,
+                  "Status: rota estimada. Confira a distância antes de salvar."
+                );
+                return true;
+              });
+          })
+          .catch(function (err) {
+            if (!isCurrent()) return false;
+            var msg = err && err.message ? err.message : "falha";
+            setText(elPonta.mapStatus, "Status: erro — " + msg);
+            showToast("Ponta a Ponta: " + msg, "error");
+
+            if (msg.indexOf(origem) >= 0) markFieldInvalid(elPonta.origem);
+            else if (msg.indexOf(destino) >= 0)
+              markFieldInvalid(elPonta.destino);
+            return false;
+          });
+      }
+    ).then(function (ok) {
+      recalcPontaPreview();
+      return ok;
+    });
   }
 
   /* =========================
@@ -1172,11 +1299,170 @@
   }
 
   /* =========================
+     ÚLTIMA SIMULAÇÃO (FORMULÁRIOS)
+     Fica salva no navegador; só "Limpar histórico" zera.
+     ========================= */
+  var FORM_STORAGE_KEY = "frete_gg_form_v1";
+  var CAMPOS_FORM = [
+    "tipo",
+    "placa",
+    "saida",
+    "chegada",
+    "origem",
+    "destino",
+    "dist",
+    "valorKm",
+    "carga",
+    "pedagios",
+    "outros",
+    "margem",
+    "obs"
+  ];
+  var restaurandoForm = false;
+  var saveFormTimer = null;
+
+  function lerCampos(group) {
+    var out = {};
+    for (var i = 0; i < CAMPOS_FORM.length; i++) {
+      var k = CAMPOS_FORM[i];
+      if (group[k]) out[k] = group[k].value;
+    }
+    return out;
+  }
+
+  function escreverCampos(group, data) {
+    if (!data) return;
+    for (var i = 0; i < CAMPOS_FORM.length; i++) {
+      var k = CAMPOS_FORM[i];
+      if (group[k] && typeof data[k] === "string") group[k].value = data[k];
+    }
+  }
+
+  function saveForms() {
+    if (restaurandoForm) return;
+    try {
+      if (!window.localStorage) return;
+      var legs = (frac.last && frac.last.legs) || [];
+      window.localStorage.setItem(
+        FORM_STORAGE_KEY,
+        JSON.stringify({
+          ponta: {
+            campos: lerCampos(elPonta),
+            doneKey: ponta.calc.busy ? "" : ponta.calc.doneKey,
+            status: elPonta.mapStatus ? elPonta.mapStatus.textContent : ""
+          },
+          frac: {
+            campos: lerCampos(elFrac),
+            destinos: (frac.destinosInputs || []).map(function (i) {
+              return i.value;
+            }),
+            doneKey: frac.calc.busy ? "" : frac.calc.doneKey,
+            legs: frac.calc.busy
+              ? []
+              : legs.map(function (l) {
+                  return {
+                    km: clampNum(l.km),
+                    label: String(l.label || ""),
+                    valueCent: clampNum(l.valueCent),
+                    estimado: !!l.estimado
+                  };
+                }),
+            status: elFrac.mapStatus ? elFrac.mapStatus.textContent : ""
+          }
+        })
+      );
+    } catch (e) {}
+  }
+
+  function scheduleSaveForms() {
+    clearTimeout(saveFormTimer);
+    saveFormTimer = setTimeout(saveForms, 300);
+  }
+
+  // Restaura a última simulação. Retorna true se havia algo salvo.
+  function restoreForms() {
+    var data = null;
+    try {
+      var raw = window.localStorage
+        ? window.localStorage.getItem(FORM_STORAGE_KEY)
+        : null;
+      if (raw) data = JSON.parse(raw);
+    } catch (e) {
+      data = null;
+    }
+    if (!data) return false;
+
+    restaurandoForm = true;
+    try {
+      if (data.ponta) {
+        escreverCampos(elPonta, data.ponta.campos);
+        if (data.ponta.doneKey && data.ponta.doneKey === pontaRouteKey())
+          ponta.calc.doneKey = data.ponta.doneKey;
+      }
+      if (data.frac) {
+        escreverCampos(elFrac, data.frac.campos);
+        var dests = Array.isArray(data.frac.destinos) ? data.frac.destinos : [];
+        if (dests.length) {
+          fracClearDestinos();
+          for (var i = 0; i < dests.length; i++) fracAddDestinoInput(dests[i]);
+        }
+        var legs = Array.isArray(data.frac.legs) ? data.frac.legs : [];
+        if (
+          legs.length &&
+          data.frac.doneKey &&
+          data.frac.doneKey === fracRouteKey()
+        ) {
+          frac.last.legs = legs;
+          frac.last.destinos = fracGetDestinosValues();
+          frac.calc.doneKey = data.frac.doneKey;
+        }
+      }
+    } finally {
+      restaurandoForm = false;
+    }
+    return true;
+  }
+
+  function clearSavedForms() {
+    try {
+      if (window.localStorage) window.localStorage.removeItem(FORM_STORAGE_KEY);
+    } catch (e) {}
+  }
+
+  /* =========================
      PONTA: EXTRATO (CARD) ✅ SEM WRAP
      ========================= */
   function pontaAddExtrato() {
     if (!validarTipoVeiculo(elPonta, "Ponta a Ponta")) return;
+    if (ponta.adding) return;
 
+    var temRota =
+      String(elPonta.origem ? elPonta.origem.value : "").trim() &&
+      String(elPonta.destino ? elPonta.destino.value : "").trim();
+
+    // Sem origem/destino: usa a distância informada manualmente.
+    if (!temRota) {
+      pontaSalvarExtrato();
+      return;
+    }
+
+    clearTimeout(autoPontaTimer);
+    ponta.adding = true;
+    setAddBtnCalculando(elPonta.btnAddExtrato, true);
+
+    pontaCalcularRota(false).then(function (ok) {
+      ponta.adding = false;
+      setAddBtnCalculando(elPonta.btnAddExtrato, false);
+      if (ok) pontaSalvarExtrato();
+      else
+        showToast(
+          "Ponta a Ponta: não foi possível calcular a rota. Nada foi salvo.",
+          "error"
+        );
+    });
+  }
+
+  function pontaSalvarExtrato() {
     var km = parseBRLToNumber(elPonta.dist ? elPonta.dist.value : "");
     var vkm = getValorKmFromUI(elPonta.tipo, elPonta.valorKm);
     var baseCent = toCents(km * vkm);
@@ -1224,10 +1510,16 @@
     renderPontaExtrato();
   }
 
+  // "Limpar histórico" zera a seção: extrato, formulário e mapa.
   function pontaClearExtrato() {
     ponta.extrato = [];
     saveExtratos();
     renderPontaExtrato();
+
+    if (elPonta.tipo) elPonta.tipo.value = "";
+    pontaClearCard();
+    updateValorKmInputs();
+    saveForms();
   }
 
   function renderPontaExtrato() {
@@ -1381,6 +1673,10 @@
      FRAC: PREVIEW
      ========================= */
   function recalcFracPreview() {
+    if (frac.calc.busy) {
+      setResCalculando(elFrac);
+      return;
+    }
     var vkm = getValorKmFromUI(elFrac.tipo, elFrac.valorKm);
     var baseCent = 0;
 
@@ -1435,80 +1731,105 @@
     });
   }
 
-  function fracCalcularRota() {
+  function fracCalcularRota(force) {
+    force = force === true;
     var origemTxt = elFrac.origem ? elFrac.origem.value : "";
     var destinos = fracGetDestinosValues();
 
     if (!String(origemTxt || "").trim()) {
       setText(elFrac.mapStatus, "Status: informe a origem.");
       markFieldInvalid(elFrac.origem);
-      return;
+      return Promise.resolve(false);
     }
     if (!destinos.length) {
       setText(elFrac.mapStatus, "Status: adicione ao menos 1 destino.");
       showToast("Adicione ao menos 1 destino no Fracionado.", "error");
-      return;
+      return Promise.resolve(false);
     }
     if (!validarTipoVeiculo(elFrac, "Fracionado")) {
       setText(elFrac.mapStatus, "Status: selecione o tipo de veículo.");
-      return;
+      return Promise.resolve(false);
     }
 
-    setText(elFrac.mapStatus, "Status: geocodificando na ordem informada...");
-
-    var nomesPontos = [String(origemTxt).trim()].concat(destinos);
-
-    geocodeSequencial(nomesPontos)
-      .then(function (pts) {
+    return runCalc(
+      frac,
+      fracRouteKey(),
+      force,
+      function () {
+        return !!(frac.last && frac.last.legs && frac.last.legs.length);
+      },
+      function (isCurrent) {
+        setResCalculando(elFrac);
         setText(
           elFrac.mapStatus,
-          "Status: calculando trechos na ordem informada..."
+          "Status: geocodificando na ordem informada..."
         );
 
-        return fracCalcularLegsPorPares(pts, nomesPontos).then(function (legs) {
-          var kmTotal = 0;
-          for (var k = 0; k < legs.length; k++) kmTotal += clampNum(legs[k].km);
+        var nomesPontos = [String(origemTxt).trim()].concat(destinos);
 
-          if (elFrac.dist) elFrac.dist.value = toFixed1PtBr(kmTotal);
+        return geocodeSequencial(nomesPontos)
+          .then(function (pts) {
+            if (!isCurrent()) return false;
+            setText(
+              elFrac.mapStatus,
+              "Status: calculando trechos na ordem informada..."
+            );
 
-          frac.last.destinos = destinos.slice(0);
-          frac.last.legs = legs;
-          frac.last.kmTotal = kmTotal;
+            return fracCalcularLegsPorPares(pts, nomesPontos).then(function (
+              legs
+            ) {
+              if (!isCurrent()) return false;
+              var kmTotal = 0;
+              for (var k = 0; k < legs.length; k++)
+                kmTotal += clampNum(legs[k].km);
 
-          var vkm = getValorKmFromUI(elFrac.tipo, elFrac.valorKm);
-          renderFracTrechosTable(legs, vkm);
-          recalcFracPreview();
+              if (elFrac.dist) elFrac.dist.value = toFixed1PtBr(kmTotal);
 
-          // Desenha o mapa usando os próprios trechos calculados em sequência.
-          drawRouteSegments(frac, legs, pts, true);
+              frac.last.destinos = destinos.slice(0);
+              frac.last.legs = legs;
+              frac.last.kmTotal = kmTotal;
 
-          setText(
-            elFrac.mapStatus,
-            "Status: rota fracionada calculada na ordem informada."
-          );
-        });
-      })
-      .catch(function (err) {
-        var msg = err && err.message ? err.message : "falha";
-        setText(elFrac.mapStatus, "Status: erro — " + msg);
-        showToast("Fracionado: " + msg, "error");
+              var vkm = getValorKmFromUI(elFrac.tipo, elFrac.valorKm);
+              renderFracTrechosTable(legs, vkm);
 
-        if (msg.indexOf(origemTxt) >= 0) {
-          markFieldInvalid(elFrac.origem);
-        } else {
-          var destInputs = frac.destinosInputs || [];
-          for (var di = 0; di < destInputs.length; di++) {
-            var valorDestino = destInputs[di]
-              ? String(destInputs[di].value || "").trim()
-              : "";
+              // Desenha o mapa usando os próprios trechos calculados em sequência.
+              drawRouteSegments(frac, legs, pts, true);
 
-            if (valorDestino && msg.indexOf(valorDestino) >= 0) {
-              markFieldInvalid(destInputs[di]);
-              break;
+              setText(
+                elFrac.mapStatus,
+                "Status: rota fracionada calculada na ordem informada."
+              );
+              return true;
+            });
+          })
+          .catch(function (err) {
+            if (!isCurrent()) return false;
+            var msg = err && err.message ? err.message : "falha";
+            setText(elFrac.mapStatus, "Status: erro — " + msg);
+            showToast("Fracionado: " + msg, "error");
+
+            if (msg.indexOf(origemTxt) >= 0) {
+              markFieldInvalid(elFrac.origem);
+            } else {
+              var destInputs = frac.destinosInputs || [];
+              for (var di = 0; di < destInputs.length; di++) {
+                var valorDestino = destInputs[di]
+                  ? String(destInputs[di].value || "").trim()
+                  : "";
+
+                if (valorDestino && msg.indexOf(valorDestino) >= 0) {
+                  markFieldInvalid(destInputs[di]);
+                  break;
+                }
+              }
             }
-          }
-        }
-      });
+            return false;
+          });
+      }
+    ).then(function (ok) {
+      recalcFracPreview();
+      return ok;
+    });
   }
 
   function fracCalcularLegsPorPares(pts, nomesPontos) {
@@ -1566,7 +1887,35 @@
      ========================= */
   function fracAddExtrato() {
     if (!validarTipoVeiculo(elFrac, "Fracionado")) return;
+    if (frac.adding) return;
 
+    var temRota =
+      String(elFrac.origem ? elFrac.origem.value : "").trim() &&
+      fracGetDestinosValues().length;
+
+    // Sem origem/destinos: usa a distância informada manualmente.
+    if (!temRota) {
+      fracSalvarExtrato();
+      return;
+    }
+
+    clearTimeout(autoFracTimer);
+    frac.adding = true;
+    setAddBtnCalculando(elFrac.btnAddExtrato, true);
+
+    fracCalcularRota(false).then(function (ok) {
+      frac.adding = false;
+      setAddBtnCalculando(elFrac.btnAddExtrato, false);
+      if (ok) fracSalvarExtrato();
+      else
+        showToast(
+          "Fracionado: não foi possível calcular a rota. Nada foi salvo.",
+          "error"
+        );
+    });
+  }
+
+  function fracSalvarExtrato() {
     var destinos = fracGetDestinosValues();
     var destinosCell = joinDestinos(destinos);
 
@@ -1638,10 +1987,20 @@
     renderFracExtrato();
   }
 
+  // "Limpar histórico" zera a seção: extrato, formulário, destinos e mapa.
   function fracClearExtrato() {
     frac.extrato = [];
     saveExtratos();
     renderFracExtrato();
+
+    if (elFrac.tipo) elFrac.tipo.value = "";
+    fracClearCard();
+    fracClearDestinos();
+    fracAddDestinoInput("");
+    fracAddDestinoInput("");
+    fracAddDestinoInput("");
+    updateValorKmInputs();
+    saveForms();
   }
 
   function renderFracExtrato() {
@@ -1725,6 +2084,7 @@
     if (elPonta.outros) elPonta.outros.value = "";
     if (elPonta.margem) elPonta.margem.value = "";
     if (elPonta.obs) elPonta.obs.value = "";
+    cancelCalc(ponta);
     clearRouteOnMap(ponta);
     setText(elPonta.mapStatus, "Status: aguardando origem e destino…");
     recalcPontaPreview();
@@ -1742,6 +2102,7 @@
     if (elFrac.margem) elFrac.margem.value = "";
     if (elFrac.obs) elFrac.obs.value = "";
 
+    cancelCalc(frac);
     frac.last = { destinos: [], legs: [], kmTotal: 0 };
     renderFracTrechosTable([], 0);
 
@@ -2237,7 +2598,9 @@
     }
 
     if (elPonta.btnRota)
-      elPonta.btnRota.addEventListener("click", pontaCalcularRota);
+      elPonta.btnRota.addEventListener("click", function () {
+        pontaCalcularRota(true);
+      });
     if (elPonta.btnLimpar)
       elPonta.btnLimpar.addEventListener("click", pontaClearCard);
     if (elPonta.btnAddExtrato)
@@ -2256,7 +2619,9 @@
       elFrac.btnLimparDestinos.addEventListener("click", fracClearDestinos);
 
     if (elFrac.btnRota)
-      elFrac.btnRota.addEventListener("click", fracCalcularRota);
+      elFrac.btnRota.addEventListener("click", function () {
+        fracCalcularRota(true);
+      });
     if (elFrac.btnLimpar)
       elFrac.btnLimpar.addEventListener("click", fracClearCard);
     if (elFrac.btnAddExtrato)
@@ -2296,19 +2661,44 @@
     fracAddDestinoInput("");
     fracAddDestinoInput("");
 
+    var restaurado = restoreForms();
+
     updateValorKmInputs();
     renderPontaExtrato();
     atualizarResumoPonta();
     renderFracExtrato();
 
-    setText(elPonta.mapStatus, "Status: aguardando origem e destino…");
-    setText(elFrac.mapStatus, "Status: aguardando origem e destinos…");
+    var msgRestaurado =
+      "Status: última simulação restaurada. Clique em Recalcular rota para ver o mapa.";
+    setText(
+      elPonta.mapStatus,
+      restaurado && ponta.calc.doneKey
+        ? msgRestaurado
+        : "Status: aguardando origem e destino…"
+    );
+    setText(
+      elFrac.mapStatus,
+      restaurado && frac.calc.doneKey
+        ? msgRestaurado
+        : "Status: aguardando origem e destinos…"
+    );
 
-    renderFracTrechosTable([], 0);
+    renderFracTrechosTable(
+      frac.last.legs || [],
+      getValorKmFromUI(elFrac.tipo, elFrac.valorKm)
+    );
     recalcPontaPreview();
     recalcFracPreview();
 
     bindEvents();
+
+    // Salva o formulário a cada alteração.
+    document.addEventListener("input", scheduleSaveForms);
+    document.addEventListener("change", scheduleSaveForms);
+    document.addEventListener("click", function (ev) {
+      var t = ev && ev.target;
+      if (t && t.tagName === "BUTTON") scheduleSaveForms();
+    });
   }
 
   if (document.readyState === "loading") {
