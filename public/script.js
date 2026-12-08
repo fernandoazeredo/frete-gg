@@ -62,9 +62,15 @@
     return isFinite(x) ? x : 0;
   }
 
-  function toFixed1PtBr(n) {
+  // Arredonda para 1 casa sem erro de ponto flutuante (33,55 -> 33,6).
+  function round1(n) {
     var x = clampNum(n);
-    return x.toFixed(1).replace(".", ",");
+    var r = Number(Math.round(Number(x + "e1")) + "e-1");
+    return isFinite(r) ? r : Math.round(x * 10) / 10;
+  }
+
+  function toFixed1PtBr(n) {
+    return round1(n).toFixed(1).replace(".", ",");
   }
 
   function formatCurrency(n) {
@@ -532,7 +538,24 @@
   }
 
   function pdfSafeText(v) {
-    return cleanLabel(String(v == null ? "" : v));
+    var t = String(v == null ? "" : v)
+      .replace(/[\u2190-\u21FF\u2794\u279C\u27A1\u27F6]/g, " -> ")
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u2013\u2014]/g, "-")
+      .replace(/\u2026/g, "...")
+      .replace(/[^\u0000-\u00FF]/g, "");
+    return cleanLabel(t);
+  }
+
+  // Destinos do fracionado: um destino por linha no PDF.
+  function pdfDestinosText(s, maxLen) {
+    var parts = pdfSafeText(s).split(/\s*\|\s*/);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i]) out.push(wrapLongText(parts[i], maxLen));
+    }
+    return out.join("\n");
   }
 
   function pdfAddHeader(doc, titulo) {
@@ -2136,7 +2159,7 @@
       }
 
       totalCent += clampNum(freteCent);
-      totalKm += kmItem;
+      totalKm += round1(kmItem);
       totalLucroCent += clampNum(it.lucroCent);
 
       body.push([
@@ -2272,7 +2295,7 @@
 
       totalCent += clampNum(freteCent);
       totalLucroCent += clampNum(it.lucroCent);
-      totalKm += kmItem;
+      totalKm += round1(kmItem);
       qtdTrechosPdf += stPdf.qtd;
       totalTrechosPdfCent += stPdf.totalCent;
 
@@ -2283,7 +2306,7 @@
         pdfSafeText(it.saida || ""),
         pdfSafeText(it.chegada || ""),
         wrapLongText(pdfSafeText(it.origem || ""), 35),
-        wrapLongText(pdfSafeText(it.destinosTexto || ""), 42),
+        pdfDestinosText(it.destinosTexto || "", 42),
         toFixed1PtBr(kmItem),
         formatCurrency(centsToNumber(freteCent)),
         wrapLongText(pdfSafeText(it.obs || ""), 22)
@@ -2313,7 +2336,7 @@
       [
         "Total de Fretes",
         formatCurrency(centsToNumber(totalCent)),
-        "Média por Destino",
+        qtdTrechosPdf ? "Média por trecho" : "Média por registro",
         formatCurrency(centsToNumber(mediaCent)),
         "Total do Lucro",
         formatCurrency(centsToNumber(totalLucroCent))
@@ -2321,10 +2344,14 @@
       [
         "Média de KM",
         toFixed1PtBr(mediaKm),
-        "Base da média",
-        qtdTrechosPdf ? "Por trecho/destino" : "Por registro",
-        "",
-        ""
+        "Total dos trechos",
+        formatCurrency(centsToNumber(qtdTrechosPdf ? totalTrechosPdfCent : totalCent)),
+        "Adicionais e margem",
+        formatCurrency(
+          centsToNumber(
+            qtdTrechosPdf ? Math.max(0, totalCent - totalTrechosPdfCent) : 0
+          )
+        )
       ]
     ]);
 
@@ -2445,11 +2472,37 @@
             ? leg.valueCent
             : toCents(kmLeg * clampNum(valorKmNum));
 
-        bodyT.push([
+        var rowT = [
           String(t + 1),
           wrapLongText(pdfSafeText(leg.label || ""), 74),
           toFixed1PtBr(kmLeg),
           formatCurrency(centsToNumber(vCent))
+        ];
+        rowT._cent = Math.round(clampNum(vCent));
+        bodyT.push(rowT);
+      }
+
+      var somaTrechosCent = 0;
+      for (var q = 0; q < bodyT.length; q++) somaTrechosCent += bodyT[q]._cent;
+      var freteRegCent = getFreteCentValue(normalizeExtratoItem(reg) || reg);
+      for (var q2 = 0; q2 < bodyT.length; q2++) delete bodyT[q2]._cent;
+      if (freteRegCent && freteRegCent > somaTrechosCent) {
+        bodyT.push([
+          "",
+          "Adicionais e margem (carga/descarga, pedágios, outros, lucro)",
+          "",
+          formatCurrency(centsToNumber(freteRegCent - somaTrechosCent))
+        ]);
+      }
+      if (freteRegCent) {
+        bodyT.push([
+          "",
+          { content: "Frete total do registro", styles: { fontStyle: "bold" } },
+          "",
+          {
+            content: formatCurrency(centsToNumber(freteRegCent)),
+            styles: { fontStyle: "bold" }
+          }
         ]);
       }
 
